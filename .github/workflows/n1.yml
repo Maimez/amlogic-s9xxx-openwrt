@@ -1,24 +1,35 @@
 name: Build N1 side router
+
 on:
   workflow_dispatch:
   push:
     paths:
-      - '.github/workflows/n1.yml'
-      - 'config/n1/**'
+      - ".github/workflows/n1.yml"
+      - "config/n1/**"
+
 permissions:
-  contents: read
+  contents: write
+
+env:
+  FIRMWARE_SOURCE: https://github.com/immortalwrt/immortalwrt
+  FIRMWARE_BRANCH: openwrt-24.10
+  FIRMWARE_LABEL: immortalwrt-24.10
+  LAN_IP: 192.168.107.11
+
 jobs:
   firmware:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
       - name: Install build prerequisites
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget libelf-dev qemu-utils parted dosfstools uuid-runtime pigz mkbootimg device-tree-compiler
+
       - name: Prepare source and feeds
         run: |
-          git clone --depth 1 -b openwrt-24.10 https://github.com/immortalwrt/immortalwrt source
+          git clone --depth 1 -b "$FIRMWARE_BRANCH" "$FIRMWARE_SOURCE" source
           cd source
           git clone --depth 1 https://github.com/Openwrt-Passwall/openwrt-passwall2 package/n1-passwall2
           echo 'src-git pwpackages https://github.com/Openwrt-Passwall/openwrt-passwall-packages.git' >> feeds.conf.default
@@ -42,25 +53,107 @@ jobs:
           # CONFIG_PACKAGE_dnsmasq is not set
           CONFIG
           make defconfig
-          for pkg in luci-app-passwall2 vlmcsd tailscale; do grep -Fx "CONFIG_PACKAGE_${pkg}=y" .config; done
+          for pkg in luci-app-passwall2 vlmcsd tailscale; do
+            grep -Fx "CONFIG_PACKAGE_${pkg}=y" .config
+          done
+
       - name: Compile and verify root filesystem
         working-directory: source
         run: |
           make download -j8
           make -j"$(nproc)" || make -j1 V=s
           target=bin/targets/armsr/armv8
-          for pkg in luci-app-passwall2 vlmcsd tailscale; do grep -hE "^${pkg} - " "$target"/*.manifest; done
+          for pkg in luci-app-passwall2 vlmcsd tailscale; do
+            grep -hE "^${pkg} - " "$target"/*.manifest
+          done
           mkdir -p ../output
           cp "$target"/*rootfs.tar.gz ../output/
+
       - name: Package N1 firmware
         uses: ophub/amlogic-s9xxx-openwrt@main
         with:
           openwrt_path: output/*rootfs.tar.gz
           openwrt_board: s905d
           openwrt_kernel: 6.12.y
-          openwrt_ip: 192.168.107.11
+          openwrt_ip: ${{ env.LAN_IP }}
+
+      - name: Rename firmware
+        id: rename
+        env:
+          OUT: ${{ env.PACKAGED_OUTPUTPATH }}
+          LABEL: ${{ env.FIRMWARE_LABEL }}
+        run: |
+          shopt -s nullglob
+          images=("$OUT"/*.img.gz)
+          if [ "${#images[@]}" -ne 1 ]; then
+            ls -lh "$OUT"
+            echo "expected exactly one image, found ${#images[@]}"
+            exit 1
+          fi
+          src="${images[0]}"
+          kernel="$(basename "$src" | grep -oP '(?<=_k)[0-9]+\.[0-9]+(\.[0-9]+)?(?=_[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.img\.gz$)')"
+          if [ -z "$kernel" ]; then
+            echo "cannot read kernel version from $(basename "$src")"
+            exit 1
+          fi
+          built="$(date -u +%Y.%m.%d)"
+          name="phicomm-n1_${LABEL}_k${kernel}.y_${built}"
+          mkdir -p release
+          cp "$src" "release/${name}.img.gz"
+          (cd release && sha256sum "${name}.img.gz" > "${name}.img.gz.sha256")
+          {
+            echo "image=$(basename "$src")"
+            echo "kernel=$kernel"
+            echo "date=$built"
+            echo "sha256=$(cut -d' ' -f1 "release/${name}.img.gz.sha256")"
+          } > release/build-info.txt
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+          echo "date=${built}" >> "$GITHUB_OUTPUT"
+          ls -lh release
+
       - uses: actions/upload-artifact@v4
         with:
-          name: phicomm-n1
-          path: ${{ env.PACKAGED_OUTPUTPATH }}/*.img.gz
+          name: ${{ steps.rename.outputs.name }}
+          path: release/*
           if-no-files-found: error
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NAME: ${{ steps.rename.outputs.name }}
+          LAN_IP: ${{ env.LAN_IP }}
+        run: |
+          cat > notes.md <<EOF
+          ## 斐讯 N1 旁路由固件
+
+          | 项目 | 值 |
+          | --- | --- |
+          | 系统源码 | ImmortalWrt \`openwrt-24.10\` 分支（构建当天最新） |
+          | 内核 | \`${NAME##*_k}\` |
+          | 默认地址 | \`${LAN_IP}/24\` |
+          | 网关 / DNS | \`192.168.107.2\` |
+          | 默认密码 | \`password\` |
+
+          ### 内置应用
+          - PassWall 2
+          - KMS 服务器（vlmcsd）
+          - Tailscale
+          - 防火墙
+
+          LAN 口的 DHCP、IPv6 路由通告已关闭，由主路由分配地址。
+
+          ### 刷入 eMMC
+          1. 解压得到 \`.img\`，写入 U 盘后从 U 盘启动 N1。
+          2. 打开 \`http://${LAN_IP}\`，进入「系统 → 晶晨宝盒 → 安装 OpenWrt」写入 eMMC。
+          3. 写入前请先在原系统备份 eMMC。
+
+          ### 校验
+          \`\`\`sh
+          sha256sum -c ${NAME}.img.gz.sha256
+          \`\`\`
+          EOF
+          if gh release view "$NAME" >/dev/null 2>&1; then
+            gh release upload "$NAME" release/* --clobber
+          else
+            gh release create "$NAME" release/* --title "$NAME" --notes-file notes.md --latest
+          fi
