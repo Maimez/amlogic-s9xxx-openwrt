@@ -1,0 +1,71 @@
+name: Sync upstream and trigger build
+
+on:
+  schedule:
+    # 每天 UTC 20:00（北京时间 04:00）自动检查并同步上游
+    - cron: "0 20 * * *"
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: "即使上游无新提交也强制触发 N1 编译"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          # 强烈建议配置 Secret: SYNC_PAT（需具备 Contents 与 Workflows 写权限）
+          # 若未配置则回退到 github.token，但上游修改 .github/workflows/* 时 push 会失败
+          token: ${{ secrets.SYNC_PAT || github.token }}
+
+      - name: Fetch and merge upstream/main
+        id: sync
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/ophub/amlogic-s9xxx-openwrt.git 2>/dev/null \
+            || git remote set-url upstream https://github.com/ophub/amlogic-s9xxx-openwrt.git
+          git fetch upstream main
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Already up to date with upstream/main."
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! git merge --no-edit upstream/main; then
+            git merge --abort || true
+            echo "::error::Merge conflict with upstream/main. Please resolve manually."
+            exit 1
+          fi
+
+          git push origin main
+          echo "Merged upstream/main and pushed to origin/main."
+          echo "updated=true" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger N1 build workflow
+        if: steps.sync.outputs.updated == 'true' || inputs.force_build == true
+        env:
+          # 不依赖 on: push（GITHUB_TOKEN 无法触发 on: push，且 n1.yml 仅监听 n1 路径）
+          # 改用 workflow_dispatch 显式触发
+          GH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
+        run: |
+          gh workflow run n1.yml --ref main
+          echo "Dispatched n1.yml on branch main."
