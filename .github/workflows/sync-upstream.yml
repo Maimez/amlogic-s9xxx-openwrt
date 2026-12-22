@@ -67,5 +67,5 @@ jobs:
           # 改用 workflow_dispatch 显式触发
           GH_TOKEN: ${{ secrets.SYNC_PAT || github.token }}
         run: |
-          gh workflow run n1.yml --ref main
+          gh workflow run n1.yml --repo "${{ github.repository }}" --ref main
           echo "Dispatched n1.yml on branch main."
